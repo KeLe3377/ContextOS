@@ -228,6 +228,8 @@ fn run_scan_inner(
         quick: Option<SessionMeta>,
         /// 同 key 的落选副本(裁决顺位),胜者解析失败时依次回退
         fallbacks: Vec<(usize, SessionFileRef)>,
+        /// Only backfill `workspace.db` session file changes without rewriting the session body.
+        backfill_changes_only: bool,
     }
     let mut queue: Vec<WorkItem> = Vec::new();
 
@@ -381,7 +383,8 @@ fn run_scan_inner(
                     None => true,
                     Some((mtime, size, _)) => *mtime != r.mtime_ms || *size != r.size,
                 };
-            if full || force_adapter || force_session_change_backfill || changed {
+            let needs_session_write = full || force_adapter || changed;
+            if needs_session_write || force_session_change_backfill {
                 let quick = quick_map
                     .as_ref()
                     .and_then(|m| m.get(&r.file_path).cloned());
@@ -395,6 +398,7 @@ fn run_scan_inner(
                     r,
                     quick,
                     fallbacks,
+                    backfill_changes_only: force_session_change_backfill && !needs_session_write,
                 });
             }
         }
@@ -421,14 +425,12 @@ fn run_scan_inner(
 
     let mut last_notify = std::time::Instant::now();
     let mut grok_backfill_succeeded = true;
-    let mut session_change_backfill_succeeded = true;
     let mut session_changes_changed = false;
     for item in &queue {
-        if force_session_change_backfill {
+        if item.backfill_changes_only {
             match record_session_file_changes(item.adapter, &item.r, &workspace_store) {
                 Ok(recorded) => session_changes_changed |= recorded,
                 Err(error) => {
-                    session_change_backfill_succeeded = false;
                     eprintln!(
                         "[scanner] session change backfill failed {}: {error:#}",
                         item.r.file_path
@@ -588,7 +590,7 @@ fn run_scan_inner(
     if force_grok_backfill && grok_backfill_succeeded {
         store.finish_grok_parent_backfill()?;
     }
-    if force_session_change_backfill && session_change_backfill_succeeded {
+    if force_session_change_backfill {
         store.finish_session_file_change_backfill()?;
     }
     if session_changes_changed {
